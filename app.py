@@ -2,6 +2,10 @@ from flask import Flask, render_template, jsonify, request, send_from_directory,
 from scipy.optimize import linear_sum_assignment
 
 import uuid
+import time
+import threading
+import io
+import functools
 import os
 import json
 import glob
@@ -16,6 +20,64 @@ from dotenv import load_dotenv
 from collections import Counter
 
 load_dotenv()
+
+
+def _propagate_box(frame_paths, start_idx, bbox, min_score=0.5, scale=0.5):
+    """Follow one box forward and backward through a clip with template matching (normalised
+    cross-correlation of the drawn box) on half-resolution grey frames: the next position is searched
+    in a window around the last one, at three box scales. A direction stops when the match drops below
+    min_score (occluded, left the frame, or lost). Returns {frame_index: [x1, y1, x2, y2]} without start_idx."""
+    cache = {}
+
+    def grey(idx):
+        if idx not in cache:
+            im = cv2.imread(frame_paths[idx], cv2.IMREAD_GRAYSCALE)
+            cache[idx] = None if im is None else cv2.resize(im, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        return cache[idx]
+
+    first = grey(start_idx)
+    if first is None:
+        return {}
+    H, W = first.shape
+    x1, y1, x2, y2 = [v * scale for v in bbox]
+    x1, y1 = max(0, int(x1)), max(0, int(y1))
+    x2, y2 = min(W, int(round(x2))), min(H, int(round(y2)))
+    if x2 - x1 < 4 or y2 - y1 < 4:
+        return {}
+    template0 = first[y1:y2, x1:x2]
+
+    out = {}
+    for step in (1, -1):
+        template, box = template0, (x1, y1, x2 - x1, y2 - y1)
+        idx = start_idx + step
+        while idx in frame_paths:
+            im = grey(idx)
+            if im is None:
+                break
+            bx, by, bw, bh = box
+            best = None
+            for s in (0.95, 1.0, 1.05):
+                tw, th = max(4, int(round(bw * s))), max(4, int(round(bh * s)))
+                tpl = cv2.resize(template, (tw, th))
+                mx, my = max(tw, 16), max(th, 16)            # search margin around the last box
+                sx1, sy1 = max(0, bx - mx), max(0, by - my)
+                sx2, sy2 = min(W, bx + bw + mx), min(H, by + bh + my)
+                region = im[sy1:sy2, sx1:sx2]
+                if region.shape[0] < th or region.shape[1] < tw:
+                    continue
+                res = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED)
+                _, score, _, loc = cv2.minMaxLoc(res)
+                if best is None or score > best[0]:
+                    best = (score, sx1 + loc[0], sy1 + loc[1], tw, th)
+            if best is None or best[0] < min_score:
+                break
+            score, nx, ny, nw, nh = best
+            box = (nx, ny, nw, nh)   # the template stays the drawn box: updating it let the box drift onto the background
+            ox1, oy1, ox2, oy2 = nx / scale, ny / scale, (nx + nw) / scale, (ny + nh) / scale
+            out[idx] = [int(round(ox1)), int(round(oy1)), int(round(ox2)), int(round(oy2))]
+            idx += step
+    return out
+
 
 class VideoAnnotationApp:
     """Video annotation application with MongoDB backend"""
@@ -89,6 +151,7 @@ class VideoAnnotationApp:
             self.finegrained_annotations_collection = self.db['finegrained_annotations']
             self.tracking_annotations_collection = self.db['tracking_annotations']
             self.metadata_validations_collection = self.db['metadata_validations']
+            self.group_validations_collection = self.db['group_validations']
             print(f"✅ Connected to MongoDB: {self.MONGO_DB}")
         except Exception as e:
             print(f"❌ MongoDB connection failed: {e}")
@@ -186,6 +249,17 @@ class VideoAnnotationApp:
             matches = sum(iou_matrix[i, j] >= threshold for i, j in zip(row_ind, col_ind))
             return matches
         
+        # The tracker updater edits the tracking annotations in place. It is off unless TRACKING_UPDATER_ENABLED=1
+        # (in .env), so a public deployment (e.g. for the group validator) cannot change the data.
+        self.TRACKING_UPDATER_ENABLED = os.getenv('TRACKING_UPDATER_ENABLED', '0').strip().lower() in ('1', 'true', 'yes')
+
+        @self.app.before_request
+        def block_tracking_updater():
+            if not self.TRACKING_UPDATER_ENABLED and (
+                    request.path.startswith('/tracking_updater') or request.path.startswith('/api/tracking_updater/')):
+                return jsonify({'success': False,
+                                'error': 'The tracking updater is disabled (set TRACKING_UPDATER_ENABLED=1 in .env to enable it).'}), 403
+
         @self.app.route('/api/get-annotator-id')
         def get_annotator_id():
             """Get or create unique annotator ID"""
@@ -1217,7 +1291,9 @@ class VideoAnnotationApp:
 
             deleted_track_ids = set(doc.get('deleted_track_ids', []))
             frames = {
-                frame_idx: [det for det in dets if det.get('track_id') not in deleted_track_ids]
+                # Some clips contain empty {} entries; drop them so the page never draws a box without coordinates.
+                frame_idx: [det for det in dets
+                            if 'bbox' in det and 'track_id' in det and det['track_id'] not in deleted_track_ids]
                 for frame_idx, dets in doc['frames'].items()
             }
 
@@ -1226,6 +1302,8 @@ class VideoAnnotationApp:
                 'clip_id': clip_id,
                 'frames': frames,
                 'deleted_track_ids': sorted(deleted_track_ids),
+                'edited_groups': sorted(doc.get('edited_groups') or []),
+                'checked_groups': sorted(doc.get('checked_groups') or []),
             })
 
         @self.app.route('/api/tracking_updater/frame/<int:clip_id>/<int:frame_id>')
@@ -1238,7 +1316,35 @@ class VideoAnnotationApp:
             frame_name = f"{str(frame_id).zfill(self.FRAME_COUNT_PADDING)}{self.FRAME_EXTENSION}"
             if not os.path.exists(os.path.join(folder_path, frame_name)):
                 return jsonify({'error': 'Frame not found'}), 404
-            return send_from_directory(folder_path, frame_name)
+            # frames never change: let the browser keep them for a week instead of re-downloading each visit
+            return send_from_directory(folder_path, frame_name, max_age=7 * 86400)
+
+        def mark_groups_edited(clip_id, *group_ids):
+            """Remember which groups were changed in the tracker updater (shown as 'edited' there)."""
+            ids = sorted({int(g) for g in group_ids if g is not None})
+            if ids:
+                self.tracking_annotations_collection.update_one(
+                    {'clip_id': clip_id}, {'$addToSet': {'edited_groups': {'$each': ids}}})
+            # groups may have appeared or vanished: update the group validator's list for this clip
+            try:
+                refresh_group_clip(clip_id)
+            except Exception:
+                pass
+
+        def group_of_track(frames, track_id):
+            return next((d.get('group_id') for dets in frames.values() for d in dets if d.get('track_id') == track_id), None)
+
+        @self.app.route('/api/tracking_updater/check-group/<int:clip_id>/<int:group_id>', methods=['POST'])
+        def tracking_updater_check_group(clip_id, group_id):
+            """Mark (checked=true) or unmark a group as checked by hand, without changing it."""
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            checked = bool((request.json or {}).get('checked', True))
+            op = {'$addToSet': {'checked_groups': group_id}} if checked else {'$pull': {'checked_groups': group_id}}
+            result = self.tracking_annotations_collection.update_one({'clip_id': clip_id}, op)
+            if result.matched_count == 0:
+                return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            return jsonify({'success': True, 'checked': checked})
 
         @self.app.route('/api/tracking_updater/delete-track/<int:clip_id>/<int:track_id>', methods=['POST'])
         def tracking_updater_delete_track(clip_id, track_id):
@@ -1251,6 +1357,8 @@ class VideoAnnotationApp:
             )
             if result.matched_count == 0:
                 return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id}, {'frames': 1})
+            mark_groups_edited(clip_id, group_of_track(doc['frames'], track_id))
             return jsonify({'success': True})
 
         @self.app.route('/api/tracking_updater/restore-track/<int:clip_id>/<int:track_id>', methods=['POST'])
@@ -1264,6 +1372,8 @@ class VideoAnnotationApp:
             )
             if result.matched_count == 0:
                 return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id}, {'frames': 1})
+            mark_groups_edited(clip_id, group_of_track(doc['frames'], track_id))
             return jsonify({'success': True})
 
         @self.app.route('/api/tracking_updater/update-group/<int:clip_id>/<int:track_id>', methods=['POST'])
@@ -1281,6 +1391,7 @@ class VideoAnnotationApp:
                 return jsonify({'success': False, 'error': 'Clip not found'}), 404
 
             frames = doc['frames']
+            old_group = group_of_track(frames, track_id)
             changed = 0
             for dets in frames.values():
                 for det in dets:
@@ -1292,7 +1403,183 @@ class VideoAnnotationApp:
                 {'clip_id': clip_id},
                 {'$set': {'frames': frames, 'updated_at': datetime.utcnow()}}
             )
+            mark_groups_edited(clip_id, old_group, new_group_id)
             return jsonify({'success': True, 'updated_detections': changed})
+
+        @self.app.route('/api/tracking_updater/add-track/<int:clip_id>', methods=['POST'])
+        def tracking_updater_add_track(clip_id):
+            """Add a person drawn on one frame as a new track. With propagate=true the box is followed
+            forward and backward through the clip (see _propagate_box); otherwise only that frame is set."""
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            body = request.json or {}
+            try:
+                frame_idx = int(body['frame'])
+                x1, y1, x2, y2 = [int(round(float(v))) for v in body['bbox']]
+            except (KeyError, TypeError, ValueError):
+                return jsonify({'success': False, 'error': 'frame and bbox [x1, y1, x2, y2] are required'}), 400
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                return jsonify({'success': False, 'error': 'Box is too small'}), 400
+
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id})
+            if not doc:
+                return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            frames = doc['frames']
+            if str(frame_idx) not in frames:
+                return jsonify({'success': False, 'error': 'Frame not found'}), 404
+
+            all_dets = [d for dets in frames.values() for d in dets if 'track_id' in d and 'group_id' in d]   # skip empty {} entries
+            # Never reuse an id, including soft-deleted ones.
+            new_track_id = max([d['track_id'] for d in all_dets] + list(doc.get('deleted_track_ids') or []) + [-1]) + 1
+            group_id = body.get('group_id')
+            if group_id is None or group_id == '':
+                group_id = max([d['group_id'] for d in all_dets] + [-1]) + 1   # a new group of one
+            group_id = int(group_id)
+
+            boxes = {frame_idx: [x1, y1, x2, y2]}
+            if body.get('propagate', True):
+                folder = os.path.join(self.VIDEO_BASE_PATH, f"clip_{clip_id:04d}")
+                paths = {int(k): os.path.join(folder, f"{str(int(k) + 1).zfill(self.FRAME_COUNT_PADDING)}{self.FRAME_EXTENSION}")
+                         for k in frames}
+                boxes.update(_propagate_box(paths, frame_idx, [x1, y1, x2, y2]))
+
+            for idx, bbox in boxes.items():
+                frames[str(idx)].append({'bbox': bbox, 'track_id': new_track_id, 'group_id': group_id})
+            self.tracking_annotations_collection.update_one(
+                {'clip_id': clip_id},
+                {'$set': {'frames': frames, 'updated_at': datetime.utcnow()}}
+            )
+            mark_groups_edited(clip_id, group_id)
+            return jsonify({'success': True, 'track_id': new_track_id, 'group_id': group_id,
+                            'frames': sorted(boxes), 'num_frames': len(boxes)})
+
+        @self.app.route('/api/tracking_updater/update-bbox/<int:clip_id>/<int:track_id>', methods=['POST'])
+        def tracking_updater_update_bbox(clip_id, track_id):
+            """Move / resize one track's box on one frame (frame is the 0-based frame index)."""
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            body = request.json or {}
+            try:
+                frame_idx = int(body['frame'])
+                x1, y1, x2, y2 = [int(round(float(v))) for v in body['bbox']]
+            except (KeyError, TypeError, ValueError):
+                return jsonify({'success': False, 'error': 'frame and bbox [x1, y1, x2, y2] are required'}), 400
+            x1, x2 = sorted((x1, x2))
+            y1, y2 = sorted((y1, y2))
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                return jsonify({'success': False, 'error': 'Box is too small'}), 400
+
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id})
+            if not doc:
+                return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            frames = doc['frames']
+            if str(frame_idx) not in frames:
+                return jsonify({'success': False, 'error': 'Frame not found'}), 404
+            det = next((d for d in frames[str(frame_idx)] if d.get('track_id') == track_id), None)
+            created = False
+            if det is None:
+                # create=true (copy a box to a neighbouring frame): add the track to this frame,
+                # with the group it has elsewhere in the clip.
+                group_id = next((d['group_id'] for dets in frames.values() for d in dets if d.get('track_id') == track_id), None)
+                if not body.get('create') or group_id is None:
+                    return jsonify({'success': False, 'error': f'Track {track_id} is not on frame {frame_idx + 1}'}), 404
+                det = {'bbox': None, 'track_id': track_id, 'group_id': group_id}
+                frames[str(frame_idx)].append(det)
+                created = True
+            det['bbox'] = [x1, y1, x2, y2]
+            self.tracking_annotations_collection.update_one(
+                {'clip_id': clip_id},
+                {'$set': {'frames': frames, 'updated_at': datetime.utcnow()}}
+            )
+            mark_groups_edited(clip_id, det.get('group_id'))
+            return jsonify({'success': True, 'bbox': det['bbox'], 'created': created})
+
+        @self.app.route('/api/tracking_updater/delete-box/<int:clip_id>/<int:track_id>', methods=['POST'])
+        def tracking_updater_delete_box(clip_id, track_id):
+            """Remove this track's box from one frame only (the rest of the track stays). Unlike
+            delete-track this is a real removal; the box can be put back with copy-to-frame."""
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            try:
+                frame_idx = int((request.json or {})['frame'])
+            except (KeyError, TypeError, ValueError):
+                return jsonify({'success': False, 'error': 'frame is required'}), 400
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id})
+            if not doc:
+                return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            frames = doc['frames']
+            dets = frames.get(str(frame_idx), [])
+            kept = [d for d in dets if d.get('track_id') != track_id]
+            if len(kept) == len(dets):
+                return jsonify({'success': False, 'error': f'Track {track_id} is not on frame {frame_idx + 1}'}), 404
+            removed = [d for d in dets if d.get('track_id') == track_id]
+            frames[str(frame_idx)] = kept
+            remaining = sum(1 for v in frames.values() for d in v if d.get('track_id') == track_id)
+            self.tracking_annotations_collection.update_one(
+                {'clip_id': clip_id},
+                {'$set': {'frames': frames, 'updated_at': datetime.utcnow()}}
+            )
+            mark_groups_edited(clip_id, *[d.get('group_id') for d in removed])
+            return jsonify({'success': True, 'removed': removed, 'remaining_frames': remaining})
+
+        @self.app.route('/api/tracking_updater/change-track/<int:clip_id>/<int:track_id>', methods=['POST'])
+        def tracking_updater_change_track(clip_id, track_id):
+            """Give this track's box a different track id, on one frame (scope 'frame') or on this frame and
+            every later one (scope 'forward', the usual ID-switch fix). Where the target id already has a box
+            on an affected frame, the two boxes swap ids. The group follows the track id; a new target id
+            becomes a new track in a new group of its own."""
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            body = request.json or {}
+            try:
+                frame_idx = int(body['frame'])
+                new_id = int(body['new_track_id'])
+            except (KeyError, TypeError, ValueError):
+                return jsonify({'success': False, 'error': 'frame and new_track_id are required'}), 400
+            scope = body.get('scope', 'frame')
+            if scope not in ('frame', 'forward'):
+                return jsonify({'success': False, 'error': "scope must be 'frame' or 'forward'"}), 400
+            if new_id == track_id:
+                return jsonify({'success': False, 'error': 'That is already the track id'}), 400
+            if new_id < 0:
+                return jsonify({'success': False, 'error': 'Track id must be 0 or more'}), 400
+
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id})
+            if not doc:
+                return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            deleted = set(doc.get('deleted_track_ids') or [])
+            if new_id in deleted:
+                return jsonify({'success': False, 'error': f'Track {new_id} is deleted; restore it first'}), 400
+            frames = doc['frames']
+            if not any(d.get('track_id') == track_id for d in frames.get(str(frame_idx), [])):
+                return jsonify({'success': False, 'error': f'Track {track_id} is not on frame {frame_idx + 1}'}), 404
+
+            def group_of(tid):
+                return next((d['group_id'] for dets in frames.values() for d in dets if d.get('track_id') == tid), None)
+            old_group = group_of(track_id)
+            new_group = group_of(new_id)
+            is_new_track = new_group is None
+            if is_new_track:
+                new_group = max([d['group_id'] for dets in frames.values() for d in dets if 'group_id' in d] + [-1]) + 1
+
+            targets = [k for k in frames if int(k) == frame_idx or (scope == 'forward' and int(k) > frame_idx)]
+            moved = swapped = 0
+            for k in targets:
+                a = [d for d in frames[k] if d.get('track_id') == track_id]
+                b = [d for d in frames[k] if d.get('track_id') == new_id]
+                for d in a:
+                    d['track_id'], d['group_id'] = new_id, new_group
+                    moved += 1
+                for d in b:
+                    d['track_id'], d['group_id'] = track_id, old_group
+                    swapped += 1
+            self.tracking_annotations_collection.update_one(
+                {'clip_id': clip_id},
+                {'$set': {'frames': frames, 'updated_at': datetime.utcnow()}}
+            )
+            mark_groups_edited(clip_id, old_group, new_group)
+            return jsonify({'success': True, 'new_track_id': new_id, 'group_id': new_group, 'new_track': is_new_track,
+                            'moved': moved, 'swapped': swapped})
 
         ##################################
         ### ACTIVITY    VISUALIZER ANN ###
@@ -1528,6 +1815,359 @@ class VideoAnnotationApp:
                  '$setOnInsert': {'created_at': now}},
                 upsert=True)
             return jsonify({'success': True, 'is_correct': labels == predicted})
+
+        #######################
+        ### GROUP VALIDATOR ###
+        #######################
+        # One question per social group: "is this a correct group along the video?" (yes/no).
+        # A group is a group_id shared by 2+ tracks on at least one frame of a clip in tracking_annotations.
+        # One document per (clip_id, group_id, annotator_id) in group_validations.
+        # Adaptive number of answers: every group gets GROUP_VALIDATOR_BASE (2) answers; a third only when
+        # those disagree (so every group ends with an agreement or a 2-of-3 majority).
+        # GROUP_VALIDATOR_AUDIT > 0 would make a fixed random share of groups always get 3 (off).
+
+        self.GROUP_VALIDATOR_BASE = 2
+        self.GROUP_VALIDATOR_MAX = 3
+        self.GROUP_VALIDATOR_AUDIT = 0.0
+        self.GROUP_VALIDATOR_CACHE_TTL = 600          # seconds between rescans of the groups in the DB
+        self._group_cache = {'at': 0.0, 'groups': {}, 'building': False}
+
+        def clip_groups(doc):
+            """{group_id: {'track_ids': [...], 'frames': [...]}} for groups of 2+ people in this clip.
+            'frames' are the frames where 2+ of its people are visible."""
+            deleted = set(doc.get('deleted_track_ids') or [])
+            members, frames = {}, {}
+            for f, dets in doc.get('frames', {}).items():
+                per = {}
+                for d in dets:
+                    if 'bbox' not in d or 'track_id' not in d or d['track_id'] in deleted:
+                        continue
+                    g = d.get('group_id')
+                    if g is None or g == -1:
+                        continue
+                    per.setdefault(g, set()).add(d['track_id'])
+                for g, tracks in per.items():
+                    if len(tracks) >= 2:
+                        members.setdefault(g, set()).update(tracks)
+                        frames.setdefault(g, []).append(int(f))
+            return {g: {'track_ids': sorted(members[g]), 'frames': sorted(frames[g])} for g in members}
+
+        def build_all_groups():
+            out = {}
+            for doc in self.tracking_annotations_collection.find({}, {'clip_id': 1, 'frames': 1, 'deleted_track_ids': 1}):
+                for g, v in clip_groups(doc).items():
+                    out[(int(doc['clip_id']), g)] = v['frames'][0]
+            return out
+
+        def refresh_all_groups_in_background():
+            c = self._group_cache
+            if c.get('building'):
+                return
+            c['building'] = True
+
+            def work():
+                try:
+                    c['groups'], c['at'] = build_all_groups(), time.time()
+                finally:
+                    c['building'] = False
+            threading.Thread(target=work, daemon=True).start()
+
+        def all_groups():
+            """{(clip_id, group_id): first frame} for every group in the DB. Reading all clips takes ~4 s, so it
+            is never done while someone waits (except the very first time): a stale list keeps serving while a
+            background rebuild runs, and tracker edits update their own clip right away (refresh_group_clip)."""
+            c = self._group_cache
+            if not c['groups']:
+                c['groups'], c['at'] = build_all_groups(), time.time()
+            elif time.time() - c['at'] > self.GROUP_VALIDATOR_CACHE_TTL:
+                refresh_all_groups_in_background()
+            return c['groups']
+
+        def refresh_group_clip(clip_id):
+            """Recompute the groups of one clip (after a tracker edit), in milliseconds."""
+            c = self._group_cache
+            if not c['groups']:
+                return
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id}, {'frames': 1, 'deleted_track_ids': 1})
+            new = {k: v for k, v in c['groups'].items() if k[0] != clip_id}      # a new dict: group_order() notices
+            for g, v in (clip_groups(doc).items() if doc else []):
+                new[(clip_id, g)] = v['frames'][0]
+            c['groups'] = new
+
+        refresh_all_groups_in_background()       # build the list at startup, so the first annotator does not wait
+
+        def group_annotators():
+            """{(clip_id, group_id): {annotator_id: correct}} of saved validations."""
+            out = {}
+            for r in self.group_validations_collection.find({}, {'clip_id': 1, 'group_id': 1, 'annotator_id': 1, 'correct': 1}):
+                out.setdefault((r['clip_id'], r['group_id']), {})[r['annotator_id']] = bool(r.get('correct'))
+            return out
+
+        def in_audit(key):
+            """Fixed ~10% of groups (by a hash of clip and group id, so it never changes) that always get 3 answers."""
+            import hashlib
+            return hashlib.md5(f"{key[0]}:{key[1]}".encode()).digest()[0] < 256 * self.GROUP_VALIDATOR_AUDIT
+
+        def answers_needed(key, answers):
+            """2 answers; 3 if it is an audit group or the answers so far disagree."""
+            if in_audit(key) or len(set(answers.values())) > 1:
+                return self.GROUP_VALIDATOR_MAX
+            return self.GROUP_VALIDATOR_BASE
+
+        def group_status(key, answers):
+            n, need = len(answers), answers_needed(key, answers)
+            yes = sum(answers.values())
+            if n < need:
+                return 'open', None
+            return 'done', ('yes' if yes * 2 > n else 'no')
+
+        def stable_rank(*parts):
+            """Fixed pseudo-random rank (same for everyone, every run): a hash, not random()."""
+            import hashlib
+            return hashlib.md5(("egogroups-group-validator:" + ":".join(map(str, parts))).encode()).hexdigest()
+
+        self._group_order_cache = {'src': None, 'order': []}
+
+        def group_order():
+            """The fixed sequence every annotator follows. Clips are shuffled and so are the groups inside each
+            clip (both by hash); the sequence then takes one group from each clip in turn (round 1: one group
+            of every clip, round 2: a second group of every clip that has one, ...). Neighbouring groups are
+            therefore from different clips, and early results are a spread-out sample of the whole dataset."""
+            g = all_groups()
+            c = self._group_order_cache
+            if c['src'] is not g:                         # all_groups() returns a new dict when it rescans
+                per_clip = {}
+                for clip_id, group_id in g:
+                    per_clip.setdefault(clip_id, []).append((clip_id, group_id))
+                for keys in per_clip.values():
+                    keys.sort(key=lambda k: stable_rank(*k))
+                clips = sorted(per_clip, key=stable_rank)
+                order, rnd = [], 0
+                while True:
+                    batch = [per_clip[cl][rnd] for cl in clips if rnd < len(per_clip[cl])]
+                    if not batch:
+                        break
+                    order += batch
+                    rnd += 1
+                c['src'], c['order'] = g, order
+            return c['order']
+
+        def prepare_videos_after(key, n=4):
+            """Encode, in the background, the videos of the clips of the next n groups after key in the sequence."""
+            order = group_order()
+            if key not in order:
+                return
+            i = order.index(key)
+            upcoming = list(dict.fromkeys(cl for cl, _ in order[i + 1:i + 1 + n]))
+
+            def work():
+                for cl in upcoming:
+                    try:
+                        clip_video(cl)
+                    except Exception:
+                        pass
+            threading.Thread(target=work, daemon=True).start()
+
+        def pick_group(me, current=None):
+            """Earliest (clip_id, group_id) in the fixed sequence that this annotator has not answered or
+            skipped and that still needs answers (incl. a 3rd answer after a disagreement), or None.
+            Groups this annotator skipped come back only when nothing else is left."""
+            done = group_annotators()
+            skipped = {tuple(k) for k in session.get('gv_skipped', [])}
+            later = []
+            for key in group_order():
+                ann = done.get(key, {})
+                if key == current or me in ann or len(ann) >= answers_needed(key, ann):
+                    continue
+                if key in skipped:
+                    later.append(key)
+                    continue
+                prepare_videos_after(key)
+                return key
+            return later[0] if later else None
+
+        @functools.lru_cache(maxsize=4000)          # ~25 KB each -> at most ~100 MB of RAM
+        def small_frame(path, mtime, width):
+            """JPEG of a frame scaled to `width` px (decoded at reduced size by libjpeg, so it is fast)."""
+            from PIL import Image
+            im = Image.open(path)
+            im.draft('RGB', (width, width))
+            im = im.convert('RGB')
+            if im.width != width:
+                im = im.resize((width, round(im.height * width / im.width)), Image.BILINEAR)
+            buf = io.BytesIO()
+            im.save(buf, 'JPEG', quality=80, optimize=True)
+            return buf.getvalue()
+
+        # One small H.264 video per clip (960x540, 10 fps) for the validator: ~1 MB instead of ~6 MB of JPEGs.
+        # Encoded from the frames the first time a clip is opened (~0.5 s) and kept on disk.
+        self.GROUP_VALIDATOR_VIDEO_DIR = Path(os.getenv('GROUP_VALIDATOR_VIDEO_DIR', self.BASE_DIR / "EgoGroups" / "videos_mp4_gv"))
+        self._gv_video_locks = {}
+        self._gv_video_lock = threading.Lock()
+
+        def clip_video(clip_id):
+            out = self.GROUP_VALIDATOR_VIDEO_DIR / f"clip_{clip_id:04d}.mp4"
+            if out.exists():
+                return out
+            src = os.path.join(self.VIDEO_BASE_PATH, f"clip_{clip_id:04d}")
+            if not os.path.isdir(src):
+                return None
+            with self._gv_video_lock:
+                lock = self._gv_video_locks.setdefault(clip_id, threading.Lock())
+            with lock:                                   # two annotators opening the same clip encode it once
+                if not out.exists():
+                    import subprocess
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = out.with_name(out.stem + '.part.mp4')
+                    subprocess.run(['nice', '-n', '10', 'ffmpeg', '-y', '-loglevel', 'error', '-threads', '4', '-framerate', '10',
+                                    '-i', os.path.join(src, f"%0{self.FRAME_COUNT_PADDING}d{self.FRAME_EXTENSION}"),
+                                    '-vf', 'scale=960:-2', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28',
+                                    '-g', '25', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(tmp)],
+                                   check=True, timeout=120)
+                    tmp.rename(out)
+            return out
+
+        @self.app.route('/api/group_validator/video/<int:clip_id>')
+        def group_validator_video(clip_id):
+            try:
+                path = clip_video(clip_id)
+            except Exception as e:
+                return jsonify({'error': f'Could not make the video: {e}'}), 500
+            if path is None:
+                return jsonify({'error': 'Clip not found'}), 404
+
+            # range requests (seeking) are supported; the file never changes, so the browser keeps it
+            return send_from_directory(str(path.parent.resolve()), path.name, mimetype='video/mp4', max_age=7 * 86400)
+
+        @self.app.route('/api/group_validator/frame/<int:clip_id>/<int:frame_id>')
+        def group_validator_frame(clip_id, frame_id):
+            """Half-size frame (960 px wide, ~1/4 of the bytes) for the validator's player; frame_id is 1-indexed.
+            Boxes stay in full-resolution coordinates: the page scales the image up to the original size."""
+            path = os.path.join(self.VIDEO_BASE_PATH, f"clip_{clip_id:04d}",
+                                f"{str(frame_id).zfill(self.FRAME_COUNT_PADDING)}{self.FRAME_EXTENSION}")
+            if not os.path.exists(path):
+                return jsonify({'error': 'Frame not found'}), 404
+            mtime = os.path.getmtime(path)
+            etag = f'"{clip_id}-{frame_id}-{int(mtime)}-960"'
+            if request.headers.get('If-None-Match') == etag:
+                return '', 304
+            from flask import Response
+            resp = Response(small_frame(path, mtime, 960), mimetype='image/jpeg')
+            resp.headers['Cache-Control'] = 'public, max-age=604800, immutable'
+            resp.headers['ETag'] = etag
+            return resp
+
+        def group_url(key):
+            return f"/group_validator/{key[0]}/{key[1]}"
+
+        @self.app.route('/group_validator')
+        def group_validator_start():
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            key = pick_group(metadata_annotator_id())
+            if key is None:
+                return "<h2 style='font-family:sans-serif;padding:40px'>Every group already has enough answers, " \
+                       "or you have answered every group still open. Thank you!</h2>"
+            return redirect(group_url(key))
+
+        @self.app.route('/group_validator/<int:clip_id>/<int:group_id>')
+        def group_validator(clip_id, group_id):
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            metadata_annotator_id()
+            return render_template('group_validator.html', clip_id=clip_id, group_id=group_id)
+
+        @self.app.route('/api/group_validator/group/<int:clip_id>/<int:group_id>')
+        def group_validator_group(clip_id, group_id):
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id})
+            if not doc:
+                return jsonify({'success': False, 'error': 'Clip not found'}), 404
+            groups = clip_groups(doc)
+            if group_id not in groups:
+                refresh_group_clip(clip_id)           # the list is out of date for this clip: fix it now
+                return jsonify({'success': False, 'gone': True,
+                                'error': f'Group {group_id} is no longer a group of 2+ people in clip {clip_id} (it was edited in the tracker)'}), 404
+            deleted = set(doc.get('deleted_track_ids') or [])
+            frames = {f: [{'bbox': d['bbox'], 'track_id': d['track_id'], 'group_id': d.get('group_id')}
+                          for d in dets if 'bbox' in d and 'track_id' in d and d['track_id'] not in deleted]
+                      for f, dets in doc['frames'].items()}
+            q = {'clip_id': clip_id, 'group_id': group_id}
+            mine = self.group_validations_collection.find_one({**q, 'annotator_id': metadata_annotator_id()})
+            meta = load_clip_metadata(clip_id) or {}
+            order = sorted(groups, key=lambda g: groups[g]['frames'][0])
+            try:
+                from PIL import Image
+                with Image.open(os.path.join(self.VIDEO_BASE_PATH, f"clip_{clip_id:04d}",
+                                             f"{'1'.zfill(self.FRAME_COUNT_PADDING)}{self.FRAME_EXTENSION}")) as im0:
+                    frame_size = list(im0.size)      # header only, no decode
+            except Exception:
+                frame_size = [1920, 1080]
+            return jsonify({'success': True, 'clip_id': clip_id, 'group_id': group_id,
+                            'num_frames': len(frames), 'frames': frames, 'frame_size': frame_size,
+                            'group': groups[group_id],
+                            # frames where at least one member is visible (the player runs over all of them)
+                            'member_frames': sorted(int(f) for f, dets in frames.items()
+                                                    if any(d.get('group_id') == group_id for d in dets)),
+                            'other_groups': [g for g in order if g != group_id],
+                            'index_in_clip': order.index(group_id) + 1, 'groups_in_clip': len(order),
+                            'my_answer': None if not mine else ('yes' if mine['correct'] else 'no'),
+                            'my_notes': (mine or {}).get('notes', ''),
+                            'n_annotators': len(answers := {r['annotator_id']: bool(r.get('correct')) for r in
+                                                            self.group_validations_collection.find(q, {'annotator_id': 1, 'correct': 1})}),
+                            'needed': answers_needed((clip_id, group_id), answers),
+                            'info': {k: meta.get(k) for k in ('city', 'country', 'globe_region')}})
+
+        @self.app.route('/api/group_validator/save/<int:clip_id>/<int:group_id>', methods=['POST'])
+        def group_validator_save(clip_id, group_id):
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            data = request.json or {}
+            if data.get('answer') not in ('yes', 'no'):
+                return jsonify({'success': False, 'error': 'answer must be yes or no'}), 400
+            doc = self.tracking_annotations_collection.find_one({'clip_id': clip_id})
+            group = clip_groups(doc).get(group_id) if doc else None
+            if group is None:
+                return jsonify({'success': False, 'error': 'Group not found'}), 404
+            now = datetime.utcnow()
+            self.group_validations_collection.update_one(
+                {'clip_id': clip_id, 'group_id': group_id, 'annotator_id': metadata_annotator_id()},
+                # keep the group as it was shown, so later tracker edits can be told apart
+                {'$set': {'correct': data['answer'] == 'yes', 'track_ids': group['track_ids'],
+                          'frames': group['frames'], 'notes': (data.get('notes') or '').strip(),
+                          'updated_at': now},
+                 '$setOnInsert': {'created_at': now}},
+                upsert=True)
+            return jsonify({'success': True})
+
+        @self.app.route('/api/group_validator/next')
+        def group_validator_next():
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            c, g = request.args.get('clip', type=int), request.args.get('group', type=int)
+            if c is not None and request.args.get('skip'):
+                session['gv_skipped'] = (session.get('gv_skipped', []) + [[c, g]])[-1000:]
+            key = pick_group(metadata_annotator_id(), (c, g) if c is not None else None)
+            return jsonify({'success': True, 'url': group_url(key) if key else None})
+
+        @self.app.route('/api/group_validator/progress')
+        def group_validator_progress():
+            if self.db is None:
+                return jsonify({'success': False, 'error': 'Database not connected'}), 500
+            me = metadata_annotator_id()
+            groups = all_groups()
+            done = group_annotators()
+            st = [group_status(k, done.get(k, {})) for k in groups]
+            two = [list(done[k].values())[:2] for k in groups if len(done.get(k, {})) >= 2]
+            return jsonify({'success': True, 'groups': len(groups),
+                            'complete': sum(s == 'done' for s, _ in st),
+                            'started': sum(len(done.get(k, {})) > 0 for k in groups),
+                            'decided_yes': sum(v == 'yes' for _, v in st), 'decided_no': sum(v == 'no' for _, v in st),
+                            'pairs': len(two), 'pairs_agree': sum(a[0] == a[1] for a in two),
+                            'audit_groups': sum(in_audit(k) for k in groups),
+                            'answers': sum(len(a) for a in done.values()),
+                            'mine': sum(me in a for a in done.values())})
 
         ####################
         ### MISCELANIOUS ###
